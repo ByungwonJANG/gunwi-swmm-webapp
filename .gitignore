@@ -1,0 +1,20 @@
+# 인증키
+.streamlit/secrets.toml
+.env
+
+# 파이썬 환경·캐시
+.venv/
+__pycache__/
+*.pyc
+
+# SWMM 실행 결과
+*.out
+*.rpt
+runs/
+
+# 과제 안내·발표 자료 (저장소에 넣지 않음)
+*.pdf
+*.pptx
+
+# 원본 PCSWMM 모델 복사본 (웹앱은 models/ 사용)
+data/models/
