@@ -6,11 +6,12 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 from pyswmm import Links, Nodes, Output, Simulation
 from swmm.toolkit.shared_enum import LinkAttribute, NodeAttribute, SystemAttribute
 
-from .scenarios import MODELS, MODES, RAINS
+from .scenarios import MODELS, MODES, RAINS, RIVERS, STAGE_RIVER, STATIONS
 
 
 @dataclass
@@ -23,11 +24,28 @@ class Params:
     mode: str = 'fast'
     custom_rain: list = None      # [(datetime, mm/hr), ...] 외부(API) 강우. 있으면 rain 대신 사용
     custom_label: str = ''
+    # 하천 수위 조건 (scenarios.RIVER_MODES). 수위는 각 방류구 계획홍수위 기준 차이(m)로 정의
+    river_mode: str = 'plan'
+    river_base: float = -3.0      # 가상: 평상시 수위 (두 하천 공통)
+    river_peak: float = -0.5      # 가상: 위천 본류 첨두 수위
+    river_lag: float = 4.0        # 가상: 위천 본류 첨두 시각 (강우 첨두 후, 시간)
+    sinan_peak: float = -0.5      # 가상: 신안천 첨두 수위
+    sinan_lag: float = 1.0        # 가상: 신안천 첨두 시각
+    river_obs: list = None        # 실측: [(datetime, 계획홍수위 기준 m), ...] 두 하천 공통
+    river_label: str = ''
+
+    def river_text(self):
+        if self.river_mode == 'synthetic':
+            return (f'하천 가상(위천 {self.river_peak:+g} m +{self.river_lag:g} h, '
+                    f'신안천 {self.sinan_peak:+g} m +{self.sinan_lag:g} h)')
+        if self.river_mode == 'observed':
+            return self.river_label or '하천 실측'
+        return '하천 ' + ('계획홍수위' if self.river_mode == 'plan' else '자유방류')
 
     def describe(self):
         r = (self.custom_label or '외부 강우') if self.custom_rain else RAINS[self.rain].label
         return (f"{MODELS[self.model]['label']} · {r} · 강우×{self.rain_factor:g} · "
-                f"불투수 {self.imperv_delta:+g}%p · 조도×{self.rough_factor:g}")
+                f"불투수 {self.imperv_delta:+g}%p · 조도×{self.rough_factor:g} · {self.river_text()}")
 
 
 @dataclass
@@ -40,6 +58,7 @@ class Result:
     links: pd.DataFrame           # 관로별 요약
     system: pd.DataFrame          # 시간별 강우·유출·방류·월류
     warnings: list = field(default_factory=list)
+    river: pd.DataFrame = None    # 하천 수위 (계획홍수위 기준 m), 열 = wicheon/sinan. 자유방류면 None
 
     @property
     def out_path(self):
@@ -65,18 +84,78 @@ def link_geom(model):
     return out
 
 
+def _rain_setup(p: Params):
+    """(시작, 끝 'MM/DD/YYYY HH:MM:SS', 시계열 이름, 형식, 기록간격 'HH:MM', 간격 분)"""
+    if p.custom_rain:
+        t0, t1 = p.custom_rain[0][0], p.custom_rain[-1][0]
+        dt = int((p.custom_rain[1][0] - t0).total_seconds() // 60) if len(p.custom_rain) > 1 else 60
+        return (t0.strftime('%m/%d/%Y %H:%M:%S'), (t1 + pd.Timedelta(hours=3)).strftime('%m/%d/%Y %H:%M:%S'),
+                'CUSTOM', 'INTENSITY', f'{dt // 60:02d}:{dt % 60:02d}', dt)
+    r = RAINS[p.rain]
+    h, m = map(int, r.interval.split(':'))
+    return r.start, r.end, r.key, 'VOLUME', r.interval, h * 60 + m
+
+
+@lru_cache(maxsize=32)
+def _builtin_rain(model, key, interval_min):
+    """모델 내장 강우 시계열 -> 강우강도(mm/hr) Series."""
+    sec, rows = None, {}
+    for line in _template(model):
+        s = line.strip()
+        if s.startswith('['):
+            sec = s; continue
+        t = s.split()
+        if sec == '[TIMESERIES]' and len(t) == 4 and t[0] == key:
+            rows[pd.Timestamp(f'{t[1]} {t[2]}')] = float(t[3]) * 60 / interval_min
+    return pd.Series(rows).sort_index()
+
+
+def rain_intensity(p: Params) -> pd.Series:
+    if p.custom_rain:
+        return pd.Series({pd.Timestamp(t): v for t, v in p.custom_rain}).sort_index() * p.rain_factor
+    *_, key, _, _, dt = _rain_setup(p)
+    return _builtin_rain(p.model, key, dt) * p.rain_factor
+
+
+def river_offset(p: Params):
+    """하천 수위(계획홍수위 기준 m)의 10분 간격 DataFrame, 열 = 하천(wicheon, sinan). 자유방류면 None.
+
+    방류구 수위 = 그 방류구 측점의 계획홍수위 + 이 값 (하천별 수면을 계획홍수위 기울기대로 평행이동)."""
+    start, end, *_ = _rain_setup(p)
+    idx = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq='10min')
+    if p.river_mode == 'free':
+        return None
+    if p.river_mode == 'plan':
+        return pd.DataFrame({r: 0.0 for r in RIVERS}, index=idx)
+    if p.river_mode == 'observed':
+        if not p.river_obs:
+            raise ValueError('실측 하천 수위 자료가 없습니다')
+        s = pd.Series({pd.Timestamp(t): v for t, v in p.river_obs}).sort_index()
+        s = s.reindex(s.index.union(idx)).interpolate('time').ffill().bfill().reindex(idx)
+        return pd.DataFrame({r: s.values for r in RIVERS}, index=idx)
+    # 가상 수문곡선: 강우 1시간 이동평균 첨두 + 하천별 지연시간에 첨두. 상승 폭 4시간, 하강 폭 8시간
+    rain = rain_intensity(p)
+    rain = rain.reindex(pd.date_range(rain.index[0], rain.index[-1], freq='1min')).ffill().fillna(0)
+    t_rain = rain.rolling('60min').mean().idxmax()
+    out = {}
+    for r, peak, lag in (('wicheon', p.river_peak, p.river_lag), ('sinan', p.sinan_peak, p.sinan_lag)):
+        dh = np.asarray((idx - (t_rain + pd.Timedelta(hours=lag))).total_seconds() / 3600)
+        shape = np.exp(-(dh / np.where(dh >= 0, 8.0, 4.0)) ** 2)
+        out[r] = p.river_base + (peak - p.river_base) * shape
+    return pd.DataFrame(out, index=idx)
+
+
+def _stage_river(stage):
+    """방류구 고정수위 -> 하천 (측점 계획홍수위와 같은 값). 목록에 없으면 가까운 측점."""
+    return STAGE_RIVER.get(stage) or min(STATIONS, key=lambda s: abs(s[1] - stage))[2]
+
+
 def build_inp(p: Params) -> str:
     """템플릿 inp에 시나리오 조건을 반영한 텍스트."""
     step = MODES[p.mode]['step']
-    if p.custom_rain:
-        t0, t1 = p.custom_rain[0][0], p.custom_rain[-1][0]
-        start = t0.strftime('%m/%d/%Y %H:%M:%S')
-        end = (t1 + pd.Timedelta(hours=3)).strftime('%m/%d/%Y %H:%M:%S')
-        dt = int((p.custom_rain[1][0] - t0).total_seconds() // 60) if len(p.custom_rain) > 1 else 60
-        series, fmt, interval = 'CUSTOM', 'INTENSITY', f'{dt // 60:02d}:{dt % 60:02d}'
-    else:
-        r = RAINS[p.rain]
-        start, end, series, fmt, interval = r.start, r.end, r.key, 'VOLUME', r.interval
+    start, end, series, fmt, interval, dt = _rain_setup(p)
+    roff = river_offset(p) if p.river_mode != 'plan' else None
+    river_ts = {}   # 계획홍수위 -> 시계열 이름
     (sd, st), (ed, et) = start.split(), end.split()
     opts = {
         'START_DATE': sd, 'START_TIME': st, 'REPORT_START_DATE': sd, 'REPORT_START_TIME': st,
@@ -94,6 +173,10 @@ def build_inp(p: Params) -> str:
             if sec == '[TIMESERIES]' and p.custom_rain:
                 out += [f'CUSTOM  {t:%m/%d/%Y %H:%M}  {v:.3f}' for t, v in p.custom_rain]
                 out.append(f'CUSTOM  {p.custom_rain[-1][0] + pd.Timedelta(minutes=dt):%m/%d/%Y %H:%M}  0')
+            if sec == '[TIMESERIES]' and roff is not None:
+                for stage, name_ in river_ts.items():
+                    col = roff[_stage_river(stage)]
+                    out += [f'{name_}  {t:%m/%d/%Y %H:%M}  {stage + v:.3f}' for t, v in col.items()]
             sec = s
             out.append(line)
             if sec == '[REPORT]':
@@ -104,6 +187,15 @@ def build_inp(p: Params) -> str:
             out.append(line); continue
         if sec == '[OPTIONS]' and t[0] in opts:
             seen.add(t[0]); out.append(f'{t[0]:<20} {opts[t[0]]}'); continue
+        if sec == '[OUTFALLS]' and t[2] == 'FIXED' and p.river_mode != 'plan':
+            gated = t[4] if len(t) > 4 else 'NO'
+            if p.river_mode == 'free':
+                out.append(f'{t[0]}  {t[1]}  FREE  {gated}')
+            else:
+                stage = float(t[3])
+                name_ = river_ts.setdefault(stage, f'RIV_{round(stage * 100)}')
+                out.append(f'{t[0]}  {t[1]}  TIMESERIES  {name_}  {gated}')
+            continue
         if sec == '[RAINGAGES]':
             out.append(f'{t[0]}  {fmt}  {interval}  {p.rain_factor:g}  TIMESERIES  {series}'); continue
         if sec == '[SUBCATCHMENTS]' and p.imperv_delta:
@@ -193,7 +285,7 @@ def run(p: Params, progress=None) -> Result:
         'n_links': len(links),
         'elapsed': elapsed,
     }
-    return Result(p, elapsed, work, kpi, nodes, links, sysdf, warns)
+    return Result(p, elapsed, work, kpi, nodes, links, sysdf, warns, river=river_offset(p))
 
 
 def node_series(res: Result, node: str) -> pd.DataFrame:

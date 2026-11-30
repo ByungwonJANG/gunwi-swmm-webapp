@@ -2,15 +2,17 @@
 import shutil
 from datetime import date, datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from gunwi.geo import network, outfall_tags
 from gunwi.kma import AWS_STATIONS, aws_minute_rain, forecast_rain
+from gunwi.outfalls import CLOSED, DRY, OPEN, outfall_series
 from gunwi.profile import path_through, profile_data
 from gunwi.runner import Params, link_series, node_series, run
-from gunwi.scenarios import MODELS, MODES, RAINS
+from gunwi.scenarios import MODELS, MODES, RAINS, RIVER_MODES, RIVER_REF, RIVERS, STATIONS
 
 st.set_page_config(page_title='군위읍 도시침수 시나리오 분석', page_icon='🌧️', layout='wide')
 
@@ -48,7 +50,7 @@ def hours(index):
     return (index - index[0]).total_seconds() / 3600 + (index[1] - index[0]).total_seconds() / 3600
 
 
-def profile_figure(pf, focus):
+def profile_figure(pf, focus, label='선택 맨홀'):
     """종단면: 관로(관저~관정), 지반선, 최고 수위, 시간별 수위(애니메이션)."""
     x, rim, inv = pf['x'], pf['rim'], pf['invert']
     fig = go.Figure()
@@ -74,22 +76,24 @@ def profile_figure(pf, focus):
                              hovertemplate='월류 맨홀 %{text}<extra></extra>'))
     heads = pf['heads']
     is_of = pd.isna(rim[-1])  # 마지막 노드가 하천 방류구
-    if is_of:  # 하천 수위는 관 안 수위선과 잇지 않고 따로 표시 (역류방지 수문으로 분리)
-        fig.add_trace(go.Scatter(x=[x[-1]], y=[pf['max_head'][-1]], mode='markers',
-                                 marker=dict(size=12, color='#1b64be', symbol='triangle-down'),
-                                 name='하천 수위 (방류구 외수위)', hovertemplate='하천 수위 %{y:.2f} m<extra></extra>'))
     cut = (lambda v: list(v[:-1]) + [None]) if is_of else (lambda v: list(v))
     hv = lambda row: [f'{n}<br>수위 {h:.2f} m · 수심 {h - a:.2f} m' for n, h, a in zip(pf['nodes'], row, inv)]
     t_hr = lambda t: (t - pf['t0']).total_seconds() / 3600
     first = heads.iloc[0].values
+    if is_of:  # 방류구(하천) 수위는 관 안 수위선과 잇지 않고 따로, 시간에 따라 움직이게 표시
+        fig.add_trace(go.Scatter(x=[x[-1]], y=[first[-1]], mode='markers',
+                                 marker=dict(size=13, color='#1b64be', symbol='triangle-down'),
+                                 name='방류구 수위 (하천 쪽)', hovertemplate='방류구 수위 %{y:.2f} m<extra></extra>'))
     fig.add_trace(go.Scatter(x=x, y=cut(first), mode='lines+markers', line=dict(color='#338ced', width=2.5),
                              marker=dict(size=5), name='수위', text=hv(first), hovertemplate='%{text}<extra></extra>'))
     cur = len(fig.data) - 1
-    fig.frames = [go.Frame(data=[go.Scatter(x=x, y=cut(r.values), text=hv(r.values))], traces=[cur],
-                           name=f'{t_hr(t):.2f}') for t, r in heads.iterrows()]
+    fig.frames = [go.Frame(data=[go.Scatter(x=x, y=cut(r.values), text=hv(r.values))]
+                           + ([go.Scatter(y=[r.values[-1]])] if is_of else []),
+                           traces=[cur] + ([cur - 1] if is_of else []), name=f'{t_hr(t):.2f}')
+                  for t, r in heads.iterrows()]
     i = pf['nodes'].index(focus)
     fig.add_vline(x=x[i], line=dict(color='#666666', width=1, dash='dot'))
-    fig.add_annotation(x=x[i], y=rim[i] if not pd.isna(rim[i]) else inv[i], text=f'선택 맨홀 {focus}', showarrow=True,
+    fig.add_annotation(x=x[i], y=rim[i] if not pd.isna(rim[i]) else inv[i], text=f'{label} {focus}', showarrow=True,
                        arrowhead=0, ay=-30, font=dict(size=12))
     steps = [dict(method='animate', label=f'{t_hr(t):.1f}h',
                   args=[[f'{t_hr(t):.2f}'], dict(mode='immediate', frame=dict(duration=0, redraw=False),
@@ -106,6 +110,122 @@ def profile_figure(pf, focus):
     return fig
 
 
+STATUS_COLOR = {OPEN: '#0aac23', CLOSED: '#dc3c3d', DRY: '#9c9c9c'}
+
+
+def add_river_to_profile(fig, pf, od, outfall, river_label):
+    """방류구 종단면 오른쪽에 하천(수위 면·계획홍수위)과 수문 상태를 붙인다. 프레임도 함께 갱신."""
+    x_of = pf['x'][-1]
+    L = max(40.0, 0.15 * x_of)
+    row = od['table'].set_index('outfall').loc[outfall]
+    crown = row.invert + row.height
+    rs, stt, fl = od['river_stage'][outfall], od['status'][outfall], od['flow'][outfall]
+    heads = pf['heads']
+    pick = lambda s: s.reindex(heads.index, method='nearest')
+    rs, stt, fl = pick(rs), pick(stt), pick(fl)
+    ymin = float(min(pf['invert'].min(), row.invert)) - 0.6
+    xr = [x_of, x_of + L, x_of + L, x_of, x_of]
+
+    def river_poly(v):
+        return go.Scatter(x=xr, y=[ymin, ymin, v, v, ymin])
+
+    def gate(i):
+        k = stt.iloc[i]
+        return go.Scatter(x=[x_of], y=[crown + 0.25], text=[f'수문 {k}'],
+                          marker=dict(size=18, symbol='square', color=STATUS_COLOR[k], line=dict(color='#ffffff', width=2)),
+                          customdata=[[rs.iloc[i], fl.iloc[i]]])
+
+    fig.add_trace(go.Scatter(x=[x_of, x_of + L], y=[row.plan, row.plan], mode='lines+text',
+                             line=dict(color='#666666', dash='dash', width=1.5), text=['', f'계획홍수위 {row.plan:.2f}'],
+                             textposition='top left', name='계획홍수위 (하천)', hoverinfo='skip'))
+    p0 = river_poly(rs.iloc[0])
+    fig.add_trace(go.Scatter(x=p0.x, y=p0.y, fill='toself', fillcolor='rgba(51,140,237,0.35)', mode='lines',
+                             line=dict(color='#1b64be', width=2), name=f'하천 수위 ({river_label})',
+                             hovertemplate='하천 수위 %{y:.2f} m<extra></extra>'))
+    g0 = gate(0)
+    fig.add_trace(go.Scatter(x=g0.x, y=g0.y, mode='markers+text', text=g0.text, textposition='top center',
+                             marker=dict(size=18, symbol='square', color=g0.marker.color, line=dict(color='#ffffff', width=2)),
+                             customdata=g0.customdata, name='역류방지 수문',
+                             hovertemplate='%{text}<br>하천 수위 %{customdata[0]:.2f} m<br>방류량 %{customdata[1]:.3f} m³/s'
+                                           '<extra></extra>'))
+    ir, ig = len(fig.data) - 2, len(fig.data) - 1
+    fig.frames = [go.Frame(data=list(fr.data) + [river_poly(rs.iloc[i]), gate(i)],
+                           traces=list(fr.traces) + [ir, ig], name=fr.name) for i, fr in enumerate(fig.frames)]
+    fig.add_annotation(x=x_of + L / 2, y=ymin + 0.3, text='하천', showarrow=False, font=dict(size=13, color='#1b64be'))
+    fig.update_layout(xaxis_title='상류 관로 → 방류구 → 하천 (m)', yaxis_range=[ymin, max(row.plan, rs.max(),
+                                                                                    np.nanmax(pf['rim'])) + 0.8])
+
+
+def outfall_figure(od, river_label):
+    """하천 종단 방향: 계획홍수위, 하천 수위(시간), 방류구 관, 관 속 수위(수문 상태 색)."""
+    g, stn = od['table'], od['stations']
+    x, sx = g.chain.values, stn.chain.values
+    span = max(sx.max() if len(sx) else 1, 1)
+    w = max(span * 0.006, 4)
+    ymin = min(g.invert.min(), od['inside'].min().min()) - 0.5
+    ymax = max(stn.plan.max(), od['station_stage'].max().max()) + 0.8
+    t_hr = lambda t: (t - od['t0']).total_seconds() / 3600
+    fig = go.Figure()
+    # 방류구 관 (관 바닥 ~ 윗면)
+    px_, py_ = [], []
+    for xi, a, h in zip(x, g.invert, g.height):
+        px_ += [xi - w, xi + w, xi + w, xi - w, xi - w, None]; py_ += [a, a, a + h, a + h, a, None]
+    fig.add_trace(go.Scatter(x=px_, y=py_, fill='toself', fillcolor='rgba(140,140,140,0.35)', mode='lines',
+                             line=dict(color='#8a8a8a', width=1), name='방류구 관 (바닥~윗면)', hoverinfo='skip'))
+    fig.add_trace(go.Scatter(x=sx, y=stn.plan, mode='lines+markers+text', line=dict(color='#666666', dash='dash', width=1.5),
+                             marker=dict(size=6, color='#666666'), text=[s.split()[0] for s in stn.station],
+                             textposition='top center', name='계획홍수위 (측점)',
+                             hovertemplate='%{text} 계획홍수위 %{y:.2f} m<extra></extra>'))
+    for s, c in STATUS_COLOR.items():  # 범례용
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(size=11, color=c),
+                                 name=f'관 속 수위 · 수문 {s}'))
+
+    def frame_traces(i):
+        stage = od['station_stage'].iloc[i].values
+        ins, sts = od['inside'].iloc[i].values, od['status'].iloc[i].values
+        rs, fl = od['river_stage'].iloc[i].values, od['flow'].iloc[i].values
+        txt = [f'<b>{o}</b> ({s})<br>관 속 수위 {a:.2f} m · 하천 {b:.2f} m<br>방류량 {q:.3f} m³/s · 수문 {k}'
+               for o, s, a, b, q, k in zip(g.outfall, g.station, ins, rs, fl, sts)]
+        n = {k: int((sts == k).sum()) for k in STATUS_COLOR}
+        return [
+            go.Scatter(x=list(sx) + list(sx[::-1]), y=list(stage) + [ymin] * len(sx)),
+            go.Scatter(x=sx, y=stage),
+            go.Scatter(x=x, y=[a if k != DRY else inv_ for a, k, inv_ in zip(ins, sts, g.invert)], text=txt,
+                       marker=dict(size=13, color=[STATUS_COLOR[k] for k in sts],
+                                   symbol=['circle-open' if k == DRY else 'circle' for k in sts],
+                                   line=dict(color='#ffffff', width=2))),
+            go.Scatter(text=[f'{t_hr(od["times"][i]):.1f}시간 · 수문 닫힘 {n[CLOSED]}곳 · 열림 {n[OPEN]}곳 · '
+                             f'흐름 없음 {n[DRY]}곳']),
+        ]
+
+    f0 = frame_traces(0)
+    fig.add_trace(go.Scatter(x=f0[0].x, y=f0[0].y, fill='toself', fillcolor='rgba(51,140,237,0.15)', mode='none',
+                             hoverinfo='skip', showlegend=False))
+    fig.add_trace(go.Scatter(x=f0[1].x, y=f0[1].y, mode='lines', line=dict(color='#1b64be', width=3), name='하천 수위',
+                             hovertemplate='하천 수위 %{y:.2f} m<extra></extra>'))
+    fig.add_trace(go.Scatter(x=f0[2].x, y=f0[2].y, mode='markers', text=f0[2].text, showlegend=False,
+                             marker=dict(size=13, color=f0[2].marker.color, line=dict(color='#ffffff', width=2)),
+                             hovertemplate='%{text}<extra></extra>'))
+    fig.add_trace(go.Scatter(x=[sx.min() if len(sx) else 0], y=[ymax - 0.3], mode='text', text=f0[3].text,
+                             textposition='middle right', textfont=dict(size=14), showlegend=False, hoverinfo='skip'))
+    k0 = len(fig.data) - 4
+    fig.frames = [go.Frame(data=frame_traces(i), traces=[k0, k0 + 1, k0 + 2, k0 + 3],
+                           name=f'{t_hr(t):.2f}') for i, t in enumerate(od['times'])]
+    steps = [dict(method='animate', label=f'{t_hr(t):.1f}h',
+                  args=[[f'{t_hr(t):.2f}'], dict(mode='immediate', frame=dict(duration=0, redraw=False),
+                                                 transition=dict(duration=0))]) for t in od['times']]
+    fig.update_layout(
+        height=560, margin=dict(l=10, r=10, t=95, b=10), title=dict(text=f'{river_label} · 하류 → 상류', y=0.98),
+        xaxis_title='하천 거리 (m, 측점 연결 근사)', yaxis=dict(title='표고 (EL. m)', range=[ymin, ymax]),
+        legend=dict(orientation='h', y=1.02, yanchor='bottom', x=0), hovermode='closest',
+        updatemenus=[dict(type='buttons', showactive=False, x=0, y=-0.14, xanchor='left', direction='left', buttons=[
+            dict(label='▶ 재생', method='animate',
+                 args=[None, dict(frame=dict(duration=120, redraw=False), transition=dict(duration=0), fromcurrent=True)]),
+            dict(label='⏸', method='animate', args=[[None], dict(mode='immediate', frame=dict(duration=0))])])],
+        sliders=[dict(active=0, x=0.12, len=0.88, y=-0.1, currentvalue=dict(prefix='경과 시간 '), steps=steps)])
+    return fig
+
+
 def link_class(df):
     c = pd.Series(0, index=df.index)
     c[df.depth_ratio >= 0.5] = 1
@@ -119,6 +239,9 @@ RAIN_SOURCES = ['모델 내장 강우', '기상청 실측 (AWS 1분)', '기상�
 with st.sidebar:
     st.header('① 모의조건 설정')
     src = st.radio('강우 자료', RAIN_SOURCES, help='기상청 자료는 실행할 때 API로 받아옵니다.')
+    river_opts = [k for k in RIVER_MODES if k != 'observed' or secret('HRFCO_KEY')]
+    river_mode = st.radio('하천 수위 조건 (방류구 21곳)', river_opts, format_func=RIVER_MODES.get,
+                          help='방류구가 연결된 위천·지천 수위. 하천 수위가 높으면 역류방지 수문이 닫혀 관 속 물이 빠지지 못합니다.')
     with st.form('cond'):
         model = st.radio('관망 모델', list(MODELS), format_func=lambda k: MODELS[k]['label'])
         rain, aws_stn, aws_t0, aws_hours = 'T50', 823, None, 24
@@ -141,6 +264,22 @@ with st.sidebar:
             go_preview = st.form_submit_button('🔍 강우 미리보기', width='stretch')
         else:
             st.caption('군위읍 격자(88, 99)의 최신 단기예보 1시간 강수량으로 향후 최대 3일을 모의합니다.')
+        river_base, river_peak, river_lag, sinan_peak, sinan_lag = -3.0, -0.5, 4.0, -0.5, 1.0
+        if river_mode == 'synthetic':
+            st.markdown('**가상 하천 수문곡선** · 수위는 모두 **계획홍수위 대비 (m)**, 0 = 계획홍수위')
+            river_base = st.slider('평상시 수위 (두 하천 공통)', -5.0, 0.0, -3.0, 0.5)
+            st.markdown('위천 본류 · 위천교·서부보·못골교 (방류구 7곳)')
+            river_peak = st.slider('위천 첨두 수위', -4.0, 1.0, -0.5, 0.1, key='wp')
+            river_lag = st.slider('위천 첨두 시각 (강우 첨두 후, 시간)', 0.0, 12.0, 4.0, 0.5, key='wl',
+                                  help='유역이 큰 본류는 늦게 첨두에 도달합니다')
+            st.markdown('신안천 · 신안교·군위교·봉천교·서부낙차공·동부1교 (방류구 14곳)')
+            sinan_peak = st.slider('신안천 첨두 수위', -4.0, 1.0, -0.5, 0.1, key='sp')
+            sinan_lag = st.slider('신안천 첨두 시각 (강우 첨두 후, 시간)', 0.0, 12.0, 1.0, 0.5, key='sl',
+                                  help='유역이 작은 지천은 빨리 첨두에 도달합니다. 0이면 내수 첨두와 겹치는 최악 조건')
+        elif river_mode == 'plan':
+            st.caption('하천이 모의 내내 계획홍수위에 있다고 가정 (원본 용역 조건, 가장 보수적)')
+        elif river_mode == 'free':
+            st.caption('하천 수위의 영향이 없다고 가정 (하천 수위가 충분히 낮을 때)')
         rain_factor = st.slider('강우 할증 배율 (기후변화)', 1.0, 2.0, 1.0, 0.05)
         imperv = st.slider('불투수율 변화 (도시화, %p)', -20, 30, 0, 5)
         rough = st.slider('관 조도계수 배율 (관 노후화)', 1.0, 1.5, 1.0, 0.05)
@@ -149,6 +288,14 @@ with st.sidebar:
         name = st.text_input('시나리오 이름', value=default_name, max_chars=20)
         go_run = st.form_submit_button('▶ 모델 실행', type='primary', width='stretch')
     st.caption(f'결과는 최대 {MAX_RUNS}개까지 저장되어 비교 탭에서 함께 볼 수 있습니다.')
+    if river_mode == 'synthetic':
+        with st.expander('방류구별 적용 하천 수위 보기'):
+            st.caption('방류구 수위 = 측점 계획홍수위 + 계획홍수위 대비 값. 슬라이더를 바꾸고 실행하면 갱신됩니다.')
+            st.dataframe(pd.DataFrame([{
+                '하천': RIVERS[r], '측점': n, '계획홍수위': s, '평상시': s + river_base,
+                '첨두': s + (river_peak if r == 'wicheon' else sinan_peak)} for n, s, r in STATIONS]),
+                hide_index=True, width='stretch',
+                column_config={c: st.column_config.NumberColumn(format='%.2f') for c in ('계획홍수위', '평상시', '첨두')})
 
 # ---------------------------------------------------------------- 헤더
 st.title('군위읍 도시침수 시나리오 분석')
@@ -223,7 +370,9 @@ if src == RAIN_SOURCES[1] and ss.get('preview'):
             st.caption('이대로 모의하려면 사이드바의 **▶ 모델 실행**을 누르세요.')
 
 if go_run:
-    p = Params(model=model, rain=rain, rain_factor=rain_factor, imperv_delta=imperv, rough_factor=rough, mode=mode)
+    p = Params(model=model, rain=rain, rain_factor=rain_factor, imperv_delta=imperv, rough_factor=rough, mode=mode,
+               river_mode=river_mode, river_base=river_base, river_peak=river_peak, river_lag=river_lag,
+               sinan_peak=sinan_peak, sinan_lag=sinan_lag)
     if src != RAIN_SOURCES[0]:
         with st.spinner('기상청 자료를 받는 중…'):
             try:
@@ -283,7 +432,8 @@ K = R.kpi
 base_name = names[0]
 B = ss.runs[base_name].kpi if active != base_name else None
 
-tab1, tab2, tab3, tab4 = st.tabs(['📊 대시보드', '📍 지점별 결과', '⚖️ 시나리오 비교', 'ℹ️ 모델·검증'])
+tab1, tab2, tab_r, tab3, tab4 = st.tabs(['📊 대시보드', '📍 지점별 결과', '🌊 하천·방류구', '⚖️ 시나리오 비교',
+                                          'ℹ️ 모델·검증'])
 
 # ---------------------------------------------------------------- 대시보드
 with tab1:
@@ -377,6 +527,27 @@ with tab1:
                          title=dict(text='유량 (m³/s)', font_size=13), xaxis_title='경과 시간 (시간)',
                          legend=dict(orientation='h', y=1.12, x=0))
         st.plotly_chart(f2, width='stretch')
+        riv = getattr(R, 'river', None)
+        if riv is None:
+            st.caption('하천 수위: 자유방류 (하천 영향 없음)')
+        else:
+            if isinstance(riv, pd.Series):  # 이전 버전 결과 호환
+                riv = pd.DataFrame({r: riv.values for r in RIVERS}, index=riv.index)
+            t0 = sysdf.index[0] - pd.Timedelta(minutes=5)
+            xr = (riv.index - t0).total_seconds() / 3600
+            f3 = go.Figure()
+            for i, r in enumerate(RIVERS):
+                name_, stage = RIVER_REF[r]
+                f3.add_trace(go.Scatter(x=xr, y=riv[r].values, line=dict(width=2, color=SERIES[i]),
+                                        name=f'{RIVERS[r]} ({name_} {stage} m)',
+                                        customdata=stage + riv[r].values,
+                                        hovertemplate='%{x:.1f}시간 · 계획홍수위 %{y:+.2f} m (EL. %{customdata:.2f})'))
+            f3.add_hline(y=0, line=dict(color='#666666', dash='dash', width=1),
+                         annotation_text='계획홍수위', annotation_position='bottom right')
+            f3.update_layout(height=230, margin=dict(l=10, r=10, t=30, b=10), xaxis_title='경과 시간 (시간)',
+                             hovermode='x unified', legend=dict(orientation='h', y=-0.35, x=0),
+                             title=dict(text='하천 수위 · 계획홍수위 대비 (m)', font_size=13))
+            st.plotly_chart(f3, width='stretch')
         st.markdown(f"**물수지** · 강우 {K['rain_mm']:.1f} mm 중 침투 {K['infil_mm']:.1f} mm, "
                     f"표면유출 {K['runoff_mm']:.1f} mm → 하천 방류 {K['outflow_m3']:,.0f} m³, "
                     f"맨홀 월류 {K['flood_m3']:,.0f} m³")
@@ -449,6 +620,49 @@ with tab2:
                         margin=dict(l=10, r=10, t=40, b=10))
         b.plotly_chart(g, width='stretch')
 
+# ---------------------------------------------------------------- 하천·방류구
+with tab_r:
+    st.markdown('방류구에는 **역류방지 수문**이 달려 있습니다. 관 속 수위가 하천 수위보다 높으면 수문이 열려 물이 빠지고, '
+                '하천 수위가 더 높으면 수문이 닫혀 관 속에 물이 갇힙니다. ▶ 재생으로 시간에 따른 변화를 보세요.')
+    if R.params.river_mode == 'free':
+        st.info('이 시나리오는 **자유방류**(하천 영향 없음) 조건이라 하천 수위가 없습니다. '
+                '다른 하천 수위 조건으로 실행하면 방류구와 하천 수위의 관계를 볼 수 있습니다.')
+    else:
+        ods = {rv: outfall_series(R, rv) for rv in RIVERS}
+        rows = []
+        for rv, od in ods.items():
+            dt_h = (od['times'][1] - od['times'][0]).total_seconds() / 3600
+            for r in od['table'].itertuples():
+                rows.append({'방류구': r.outfall, '하천': RIVERS[rv], '측점': r.station, '관 바닥 (EL.m)': r.invert,
+                             '관 윗면 (EL.m)': r.invert + r.height,
+                             '수문 닫힌 시간 (h)': (od['status'][r.outfall] == CLOSED).sum() * dt_h,
+                             '최대 방류량 (m³/s)': od['flow'][r.outfall].max(), '_river': rv})
+        summ = pd.DataFrame(rows).sort_values('수문 닫힌 시간 (h)', ascending=False)
+        a, b = st.columns([3, 2])
+        sel_of = a.selectbox('방류구 (수문 닫힌 시간이 긴 순)', summ['방류구'].tolist(), format_func=lambda o: (
+            lambda r: f"{o} · {r['하천']} {r['측점'].split()[0]} · 관 {r['관 바닥 (EL.m)']:.2f}~{r['관 윗면 (EL.m)']:.2f} m"
+                      f" · 닫힘 {r['수문 닫힌 시간 (h)']:.1f}h")(summ.set_index('방류구').loc[o]))
+        up_m2 = b.slider('상류 관로 거리 (m)', 50, 1500, 400, 50, key='of_up')
+        rv = summ.set_index('방류구').loc[sel_of, '_river']
+        node_seq, link_seq = path_through(R.params.model, sel_of, up_m2, 0)
+        if len(node_seq) < 2:
+            st.info('이 방류구에 연결된 관로를 찾지 못했습니다.')
+        else:
+            pf = profile_data(R, R.params.model, node_seq, link_seq)
+            fig = profile_figure(pf, sel_of, '방류구')
+            add_river_to_profile(fig, pf, ods[rv], sel_of, RIVERS[rv])
+            st.plotly_chart(fig, width='stretch')
+            st.caption('▶ 재생: 하천 수위(오른쪽 파란 면)가 관 속 수위보다 높아지면 수문이 닫히고(🔴), 관 속 물이 상류로 차오릅니다. '
+                       '수문 상태는 SWMM이 계산한 방류관 유량으로 판정합니다 (유량이 있으면 열림).')
+        st.markdown('**방류구별 요약**')
+        st.dataframe(summ.drop(columns='_river'), hide_index=True, width='stretch', column_config={
+            c: st.column_config.NumberColumn(format='%.2f') for c in summ.columns[3:7]})
+        with st.expander('하천 전체 방류구 한눈에 보기 (하천 종단 방향)'):
+            rv2 = st.radio('하천', list(RIVERS), format_func=RIVERS.get, horizontal=True)
+            st.plotly_chart(outfall_figure(ods[rv2], RIVERS[rv2]), width='stretch')
+            st.caption('가로축은 측점 위치를 하천을 따라 이은 근사 거리입니다 (하상고 자료가 없어 하천 바닥은 그리지 않음). '
+                       '점 = 방류구 앞 맨홀의 수위, 물이 없으면 방류구 관 바닥에 빈 원으로 표시.')
+
 # ---------------------------------------------------------------- 시나리오 비교
 with tab3:
     if len(ss.runs) < 2:
@@ -490,6 +704,24 @@ with tab3:
         g.update_layout(height=320, title='맨홀 월류량 합계 (m³/s)', xaxis_title='경과 시간 (시간)',
                         hovermode='x unified', margin=dict(l=10, r=10, t=40, b=10))
         st.plotly_chart(g, width='stretch')
+        with_river = [n for n in sel if getattr(ss.runs[n], 'river', None) is not None]
+        if with_river:
+            cols = st.columns(len(RIVERS))
+            for col, r in zip(cols, RIVERS):
+                g = go.Figure()
+                for n in with_river:
+                    rr = ss.runs[n]
+                    rv = rr.river if isinstance(rr.river, pd.DataFrame) else rr.river.to_frame(r)
+                    t0 = rr.system.index[0] - pd.Timedelta(minutes=5)
+                    g.add_trace(go.Scatter(x=(rv.index - t0).total_seconds() / 3600, y=rv[r].values,
+                                           name=n, line=dict(width=2, color=ss.colors[n])))
+                g.add_hline(y=0, line=dict(color='#666666', dash='dash', width=1), annotation_text='계획홍수위')
+                g.update_layout(height=280, title=f'{RIVERS[r]} 수위 · 계획홍수위 대비 (m)',
+                                xaxis_title='경과 시간 (시간)', hovermode='x unified', margin=dict(l=10, r=10, t=40, b=10))
+                col.plotly_chart(g, width='stretch')
+            free = [n for n in sel if n not in with_river]
+            if free:
+                st.caption(f"자유방류 시나리오({', '.join(free)})는 하천 수위 영향이 없어 그래프에서 빠집니다.")
         if len(sel) == 2:
             a_, b_ = (ss.runs[n].nodes.set_index('node').flood_m3 for n in sel)
             d = (b_.reindex(a_.index.union(b_.index), fill_value=0) - a_.reindex(a_.index.union(b_.index), fill_value=0))
@@ -533,8 +765,20 @@ with tab4:
 | 단기예보 1시간 강수량 | 공공데이터포털 (기상청 단기예보 조회서비스) | 향후 3일 예보 강우로 모의 |
 | 위성영상 배경지도 | Esri World Imagery / 국토교통부 브이월드 | 관망·월류 지도 배경 |
 
+### 하천 수위 조건의 영향
+방류구 24곳 중 21곳은 위천·지천에 역류방지 수문(Flap gate)으로 연결됩니다. 원본 용역은 하천이 모의 내내
+**계획홍수위**에 있다고 가정했는데, 이 가정이 월류량을 크게 좌우합니다 (당초 관망, 빠름 모드).
+
+| 강우 | 계획홍수위 고정 | 자유방류 | 가상 (두 하천 첨두 −0.5 m, 강우 2시간 뒤) | 가상 (두 하천 첨두 +0.3 m, 강우와 동시) |
+|---|---|---|---|---|
+| 50년 빈도 | 102,758 m³ | 8,429 m³ (−92%) | 72,671 m³ (−29%) | 94,076 m³ (−8%) |
+| 2023-08-10 실측 | 57,202 m³ | 1,879 m³ (−97%) | 33,290 m³ (−42%) | 52,468 m³ (−8%) |
+
+→ 군위읍 월류의 대부분은 **하천 배수위로 수문이 닫혀 관 속 물이 빠지지 못해** 생깁니다.
+하천은 **위천 본류**(위천교·서부보·못골교, 방류구 7곳)와 **신안천**(신안교·군위교·봉천교·서부낙차공·동부1교, 14곳)으로 나눠 첨두 수위와 시각을 따로 줍니다. 방류구 수위 = 측점 계획홍수위 + 하천별 계획홍수위 대비 값이므로 수면 기울기는 계획홍수위를 따릅니다.
+
 ### 한계
 - 1D 관망 해석이라 맨홀에서 넘친 물은 지표면으로 흐르지 않고 손실로 계산됩니다 (원본 용역은 2D 지표 해석 병행).
   맨홀 `L-936S`(지천 SR0364 합류부)는 원본에서도 월류량이 가장 큰 지점입니다.
-- 방류구 하천 수위는 계획홍수위 고정값입니다.
+- 가상 하천 수문곡선은 시나리오용 가정입니다. 실측 하천 수위(홍수통제소) 연동은 인증키 발급 후 추가 예정입니다.
 ''')
