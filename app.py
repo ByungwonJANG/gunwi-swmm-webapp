@@ -14,7 +14,7 @@ from gunwi.kma import AWS_STATIONS, aws_minute_rain, forecast_rain
 from gunwi.outfalls import CLOSED, DRY, OPEN, outfall_series
 from gunwi.profile import path_through, profile_data
 from gunwi.runner import Params, _rain_setup, link_series, node_series, run
-from gunwi.scenarios import MODELS, MODES, RAINS, RIVER_MODES, RIVER_REF, RIVERS, STATIONS
+from gunwi.scenarios import EVENTS, MODELS, MODES, RAINS, RIVER_MODES, RIVER_REF, RIVERS, STATIONS
 
 st.set_page_config(page_title='군위읍 도시침수 시나리오 분석', page_icon='🌧️', layout='wide')
 
@@ -237,7 +237,8 @@ def link_class(df):
 
 
 # ---------------------------------------------------------------- 사이드바: 모의조건
-RAIN_SOURCES = ['모델 내장 강우', '기상청 실측 (AWS 1분)', '기상청 단기예보']
+SRC_MODEL, SRC_EVENT, SRC_AWS, SRC_FCST = '모델 내장 강우', '저장된 호우 사상 (실측 강우·하천)', '기상청 실측 (AWS 1분)', '기상청 단기예보'
+RAIN_SOURCES = [SRC_MODEL, SRC_EVENT, SRC_AWS, SRC_FCST]
 with st.sidebar:
     st.header('① 모의조건 설정')
     src = st.radio('강우 자료', RAIN_SOURCES, help='기상청 자료는 실행할 때 API로 받아옵니다.')
@@ -246,12 +247,19 @@ with st.sidebar:
                           help='방류구가 연결된 위천·지천 수위. 하천 수위가 높으면 역류방지 수문이 닫혀 관 속 물이 빠지지 못합니다.')
     with st.form('cond'):
         model = st.radio('관망 모델', list(MODELS), format_func=lambda k: MODELS[k]['label'])
-        rain, aws_stn, aws_t0, aws_hours = 'T50', 823, None, 24
+        rain, aws_stn, aws_t0, aws_hours, ev = 'T50', 823, None, 24, None
         go_preview = False
-        if src == RAIN_SOURCES[0]:
+        if src == SRC_MODEL:
             rain = st.selectbox('강우 시나리오', list(RAINS), index=3, format_func=lambda k: RAINS[k].label)
             st.caption(RAINS[rain].note)
-        elif src == RAIN_SOURCES[1]:
+        elif src == SRC_EVENT:
+            ev = st.selectbox('호우 사상', range(len(EVENTS)), format_func=lambda i: EVENTS[i][1])
+            aws_t0 = datetime.fromisoformat(EVENTS[ev][2])
+            aws_hours = EVENTS[ev][3]
+            st.caption(f'군위 AWS 1분 강우 · {aws_t0:%Y-%m-%d %H:%M}부터 {aws_hours}시간. 강우와 위천 수위가 미리 저장되어 있어 '
+                       '하천 조건 "실측 하천 수위"와 함께 바로 실행됩니다.')
+            go_preview = st.form_submit_button('🔍 강우 미리보기', width='stretch')
+        elif src == SRC_AWS:
             aws_stn = st.selectbox('관측소', list(AWS_STATIONS),
                                    format_func=lambda k: f"{AWS_STATIONS[k]['name']} AWS ({k}) · {AWS_STATIONS[k]['addr']}")
             d1, d2 = st.columns([3, 2])
@@ -322,12 +330,14 @@ def cached_aws(stn, t0, hours, key):
 
 
 def aws_label():
+    if src == SRC_EVENT:
+        return f'실측 {EVENTS[ev][1]} 군위 AWS'
     return f'실측 {aws_t0:%Y-%m-%d %H시}~{aws_hours}h {AWS_STATIONS[aws_stn]["name"]} AWS'
 
 
 def fetch_rain():
     """선택한 기상청 자료 -> (강우강도 목록 [(시각, mm/hr)], 이름표). 비가 없으면 None."""
-    if src == RAIN_SOURCES[1]:
+    if src in (SRC_AWS, SRC_EVENT):
         mm, _ = cached_aws(aws_stn, aws_t0, aws_hours, secret('KMA_APIHUB_KEY'))
         wet = [i for i, (_, v) in enumerate(mm) if v > 0]
         if not wet:
@@ -350,7 +360,7 @@ if go_preview:
         except Exception as e:
             st.error(f'기상청 자료를 받지 못했습니다: {e}')
 
-if src == RAIN_SOURCES[1] and ss.get('preview'):
+if src in (SRC_AWS, SRC_EVENT) and ss.get('preview'):
     pv = ss.preview
     s = pd.Series({t: v for t, v in pv['data']})
     wet = s[s > 0]
@@ -383,7 +393,7 @@ if go_run:
     p = Params(model=model, rain=rain, rain_factor=rain_factor, imperv_delta=imperv, rough_factor=rough, mode=mode,
                river_mode=river_mode, river_base=river_base, river_peak=river_peak, river_lag=river_lag,
                sinan_peak=sinan_peak, sinan_lag=sinan_lag)
-    if src != RAIN_SOURCES[0]:
+    if src != SRC_MODEL:
         with st.spinner('기상청 자료를 받는 중…'):
             try:
                 custom, label = fetch_rain()
@@ -395,7 +405,7 @@ if go_run:
             st.stop()
         p.custom_rain, p.custom_label = custom, label
     if river_mode == 'observed':
-        if src == RAIN_SOURCES[2] or (src == RAIN_SOURCES[0] and not rain.startswith('OBS')):
+        if src == SRC_FCST or (src == SRC_MODEL and not rain.startswith('OBS')):
             st.warning('실측 하천 수위는 실제 날짜가 있는 강우에서만 쓸 수 있습니다. 강우를 실측 2023-08-10·2024-07-08~10 '
                        '또는 "기상청 실측 (AWS 1분)"으로 바꾸거나, 하천 조건을 가상 수문곡선으로 바꾸세요.')
             st.stop()
@@ -405,6 +415,9 @@ if go_run:
                 p.river_obs = hr_plan_offset(pd.Timestamp(w0), pd.Timestamp(w1), secret('HRFCO_KEY'))
             except Exception as e:
                 st.error(f'하천 수위 자료를 받지 못했습니다: {e}')
+                st.info('홍수통제소 API는 해외에 있는 배포 서버에서 접속이 막혀 있습니다. 강우 자료에서 '
+                        '**"저장된 호우 사상"**을 고르면 미리 저장한 실측 위천 수위로 바로 실행됩니다. '
+                        '다른 날짜는 하천 조건을 "가상 하천 수문곡선"으로 바꿔 실행하세요.')
                 st.stop()
     name = name.strip() or default_name
     bar = st.progress(0.0, text=f'SWMM 5.2 엔진 실행 중… ({p.describe()})')

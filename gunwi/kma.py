@@ -34,7 +34,9 @@ def _get(url, params, tries=3, timeout=120):
         except requests.RequestException as e:
             last = type(e).__name__
         time.sleep(2 * (i + 1))
-    raise KmaError(f'기상청 서버가 응답하지 않습니다 ({url.split("/")[2]}, {last}). 잠시 후 다시 시도해 주세요.')
+    host = url.split('/')[2]
+    who = '홍수통제소' if 'hrfco' in host else '기상청' if 'kma' in host else '공공데이터포털'
+    raise KmaError(f'{who} 서버가 응답하지 않습니다 ({host}, {last}). 잠시 후 다시 시도해 주세요.')
 
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / 'data' / 'aws_cache'

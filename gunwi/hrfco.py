@@ -43,6 +43,8 @@ def water_level(start, end, key, code=STATION['code']):
     while d <= end:
         rows.update(_day(code, d.date(), key))
         d += pd.Timedelta(days=1)
+    if not rows:  # 관측소 자료가 없는 기간 (예: 2022년 이전)
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
     s = pd.Series(rows, dtype=float).sort_index()
     return s[(s.index >= start - pd.Timedelta(hours=1)) & (s.index <= end + pd.Timedelta(hours=1))]
 
