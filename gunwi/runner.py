@@ -39,7 +39,7 @@ class Params:
             return (f'하천 가상(위천 {self.river_peak:+g} m +{self.river_lag:g} h, '
                     f'신안천 {self.sinan_peak:+g} m +{self.sinan_lag:g} h)')
         if self.river_mode == 'observed':
-            return self.river_label or '하천 실측'
+            return f'하천 실측(위천) + 가상(신안천 {self.sinan_peak:+g} m +{self.sinan_lag:g} h)'
         return '하천 ' + ('계획홍수위' if self.river_mode == 'plan' else '자유방류')
 
     def describe(self):
@@ -127,12 +127,6 @@ def river_offset(p: Params):
         return None
     if p.river_mode == 'plan':
         return pd.DataFrame({r: 0.0 for r in RIVERS}, index=idx)
-    if p.river_mode == 'observed':
-        if not p.river_obs:
-            raise ValueError('실측 하천 수위 자료가 없습니다')
-        s = pd.Series({pd.Timestamp(t): v for t, v in p.river_obs}).sort_index()
-        s = s.reindex(s.index.union(idx)).interpolate('time').ffill().bfill().reindex(idx)
-        return pd.DataFrame({r: s.values for r in RIVERS}, index=idx)
     # 가상 수문곡선: 강우 1시간 이동평균 첨두 + 하천별 지연시간에 첨두. 상승 폭 4시간, 하강 폭 8시간
     rain = rain_intensity(p)
     rain = rain.reindex(pd.date_range(rain.index[0], rain.index[-1], freq='1min')).ffill().fillna(0)
@@ -142,6 +136,11 @@ def river_offset(p: Params):
         dh = np.asarray((idx - (t_rain + pd.Timedelta(hours=lag))).total_seconds() / 3600)
         shape = np.exp(-(dh / np.where(dh >= 0, 8.0, 4.0)) ** 2)
         out[r] = p.river_base + (peak - p.river_base) * shape
+    if p.river_mode == 'observed':  # 위천 = 관측소 실측 (신안천은 관측소가 없어 가상 유지)
+        if not p.river_obs:
+            raise ValueError('실측 하천 수위 자료가 없습니다')
+        s = pd.Series({pd.Timestamp(t): v for t, v in p.river_obs}).sort_index()
+        out['wicheon'] = s.reindex(s.index.union(idx)).interpolate('time').ffill().bfill().reindex(idx).values
     return pd.DataFrame(out, index=idx)
 
 

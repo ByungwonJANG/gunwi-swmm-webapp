@@ -8,10 +8,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from gunwi.geo import network, outfall_tags
+from gunwi.hrfco import STATION as HR_STATION
+from gunwi.hrfco import plan_offset as hr_plan_offset
 from gunwi.kma import AWS_STATIONS, aws_minute_rain, forecast_rain
 from gunwi.outfalls import CLOSED, DRY, OPEN, outfall_series
 from gunwi.profile import path_through, profile_data
-from gunwi.runner import Params, link_series, node_series, run
+from gunwi.runner import Params, _rain_setup, link_series, node_series, run
 from gunwi.scenarios import MODELS, MODES, RAINS, RIVER_MODES, RIVER_REF, RIVERS, STATIONS
 
 st.set_page_config(page_title='군위읍 도시침수 시나리오 분석', page_icon='🌧️', layout='wide')
@@ -276,6 +278,14 @@ with st.sidebar:
             sinan_peak = st.slider('신안천 첨두 수위', -4.0, 1.0, -0.5, 0.1, key='sp')
             sinan_lag = st.slider('신안천 첨두 시각 (강우 첨두 후, 시간)', 0.0, 12.0, 1.0, 0.5, key='sl',
                                   help='유역이 작은 지천은 빨리 첨두에 도달합니다. 0이면 내수 첨두와 겹치는 최악 조건')
+        elif river_mode == 'observed':
+            st.markdown(f"**위천 = 실측** · 홍수통제소 {HR_STATION['name']} 수위관측소 10분 수위 "
+                        f"(대상지에서 1.1 km, 관측소 계획홍수위 EL. {HR_STATION['gdt'] + HR_STATION['pfh']:.2f} m)")
+            st.caption('모델 내장 실측강우(2023-08-10, 2024-07-08~10) 또는 기상청 AWS 실측강우와 함께 쓸 수 있습니다.')
+            st.markdown('**신안천 = 가상** (관측소 없음) · 계획홍수위 대비 (m)')
+            river_base = st.slider('신안천 평상시 수위', -5.0, 0.0, -3.0, 0.5)
+            sinan_peak = st.slider('신안천 첨두 수위', -4.0, 1.0, -0.5, 0.1, key='sp_o')
+            sinan_lag = st.slider('신안천 첨두 시각 (강우 첨두 후, 시간)', 0.0, 12.0, 1.0, 0.5, key='sl_o')
         elif river_mode == 'plan':
             st.caption('하천이 모의 내내 계획홍수위에 있다고 가정 (원본 용역 조건, 가장 보수적)')
         elif river_mode == 'free':
@@ -384,6 +394,18 @@ if go_run:
             st.warning(f'{label}: 이 기간에는 비가 없어 모의할 강우가 없습니다.')
             st.stop()
         p.custom_rain, p.custom_label = custom, label
+    if river_mode == 'observed':
+        if src == RAIN_SOURCES[2] or (src == RAIN_SOURCES[0] and not rain.startswith('OBS')):
+            st.warning('실측 하천 수위는 실제 날짜가 있는 강우에서만 쓸 수 있습니다. 강우를 실측 2023-08-10·2024-07-08~10 '
+                       '또는 "기상청 실측 (AWS 1분)"으로 바꾸거나, 하천 조건을 가상 수문곡선으로 바꾸세요.')
+            st.stop()
+        w0, w1, *_ = _rain_setup(p)
+        with st.spinner(f"홍수통제소 {HR_STATION['name']} 하천 수위를 받는 중…"):
+            try:
+                p.river_obs = hr_plan_offset(pd.Timestamp(w0), pd.Timestamp(w1), secret('HRFCO_KEY'))
+            except Exception as e:
+                st.error(f'하천 수위 자료를 받지 못했습니다: {e}')
+                st.stop()
     name = name.strip() or default_name
     bar = st.progress(0.0, text=f'SWMM 5.2 엔진 실행 중… ({p.describe()})')
     try:
@@ -494,6 +516,10 @@ with tab1:
                                     name='기상청 군위 AWS (823)', text=['군위 AWS'], textposition='top right',
                                     textfont=dict(color='#ffffff', size=12),
                                     marker=dict(size=13, color='#6a4ce2'), hoverinfo='name'))
+        fig.add_trace(go.Scattermap(lon=[HR_STATION['lon']], lat=[HR_STATION['lat']], mode='markers+text',
+                                    name=f"홍수통제소 {HR_STATION['name']} 수위관측소", text=['사직리 수위'],
+                                    textposition='bottom right', textfont=dict(color='#ffffff', size=12),
+                                    marker=dict(size=13, color='#00b894'), hoverinfo='name'))
         url, attr = BASEMAPS[bm]
         mp = dict(center=dict(lon=nodes.lon.mean(), lat=nodes.lat.mean()), zoom=14.3)
         if url:
@@ -763,6 +789,7 @@ with tab4:
 |---|---|---|
 | AWS 1분 강우 (군위 823 등) | 기상청 API허브 | 날짜를 골라 실측강우로 바로 모의. 2023-08-10 자료가 원본 모델 강우와 1분 단위로 일치함을 확인 |
 | 단기예보 1시간 강수량 | 공공데이터포털 (기상청 단기예보 조회서비스) | 향후 3일 예보 강우로 모의 |
+| 하천 수위 10분 자료 (위천 군위군(사직리), 대상지에서 1.1 km) | 홍수통제소 오픈API | 실측 강우와 같은 기간의 위천 수위를 방류구 경계조건으로 사용. 관측소 계획홍수위 EL. 80.79 m가 모델 위천 측점(80.44~81.25 m) 사이에 위치 |
 | 위성영상 배경지도 | Esri World Imagery / 국토교통부 브이월드 | 관망·월류 지도 배경 |
 
 ### 하천 수위 조건의 영향
@@ -775,10 +802,12 @@ with tab4:
 | 2023-08-10 실측 | 57,202 m³ | 1,879 m³ (−97%) | 33,290 m³ (−42%) | 52,468 m³ (−8%) |
 
 → 군위읍 월류의 대부분은 **하천 배수위로 수문이 닫혀 관 속 물이 빠지지 못해** 생깁니다.
+
+**실측 하천 수위로 본 2023-08-10**: 위천(사직리)은 강우 첨두 약 2시간 뒤인 14:30에 수위 7.36 m(EL. 80.18 m, 계획홍수위 −0.61 m)까지 올랐습니다. 이 실측 위천 수위(+ 신안천 가상)로 모의하면 총 월류량은 **19,395 m³**로, 계획홍수위 고정 가정(57,202 m³)의 약 1/3입니다 (−66%).
 하천은 **위천 본류**(위천교·서부보·못골교, 방류구 7곳)와 **신안천**(신안교·군위교·봉천교·서부낙차공·동부1교, 14곳)으로 나눠 첨두 수위와 시각을 따로 줍니다. 방류구 수위 = 측점 계획홍수위 + 하천별 계획홍수위 대비 값이므로 수면 기울기는 계획홍수위를 따릅니다.
 
 ### 한계
 - 1D 관망 해석이라 맨홀에서 넘친 물은 지표면으로 흐르지 않고 손실로 계산됩니다 (원본 용역은 2D 지표 해석 병행).
   맨홀 `L-936S`(지천 SR0364 합류부)는 원본에서도 월류량이 가장 큰 지점입니다.
-- 가상 하천 수문곡선은 시나리오용 가정입니다. 실측 하천 수위(홍수통제소) 연동은 인증키 발급 후 추가 예정입니다.
+- 신안천에는 수위관측소가 없어 실측 모드에서도 가상 수문곡선을 씁니다. 하천 수위는 측점 계획홍수위 기울기로 평행이동한 근사입니다.
 ''')
