@@ -18,3 +18,11 @@ runs/
 
 # 원본 PCSWMM 모델 복사본 (웹앱은 models/ 사용)
 data/models/
+
+# 원본 격자 (웹앱은 압축한 npz 사용)
+data/terrain/*.asc
+data/xp2d/*.asc
+
+# 과제 보고서 (저장소에 넣지 않음)
+*.hwp
+*.hwpx

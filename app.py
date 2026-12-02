@@ -7,11 +7,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from gunwi import export as ex
 from gunwi.geo import network, outfall_tags
 from gunwi.hrfco import STATION as HR_STATION
 from gunwi.hrfco import plan_offset as hr_plan_offset
 from gunwi.kma import AWS_STATIONS, aws_minute_rain, forecast_rain
 from gunwi.outfalls import CLOSED, DRY, OPEN, outfall_series
+from gunwi.inundation import DEPTH_CLASSES, XP2D_LAYERS, to_geojson_layers, xp2d_layers
 from gunwi.profile import path_through, profile_data
 from gunwi.runner import Params, _rain_setup, link_series, node_series, run
 from gunwi.scenarios import EVENTS, MODELS, MODES, RAINS, RIVER_MODES, RIVER_REF, RIVERS, STATIONS
@@ -475,14 +477,18 @@ with tab1:
     def delta(key, fmt):
         return None if B is None else fmt.format(K[key] - B[key])
 
-    c = st.columns(6)
+    c = st.columns(7)
     c[0].metric('총강우량', f"{K['rain_mm']:.1f} mm", delta(('rain_mm'), '{:+.1f} mm'), delta_color='off')
     c[1].metric('총 월류량', f"{K['flood_m3']:,.0f} m³", delta('flood_m3', '{:+,.0f} m³'), delta_color='inverse')
     c[2].metric('월류 맨홀', f"{K['flood_nodes']}곳", delta('flood_nodes', '{:+d}곳'), delta_color='inverse')
     c[3].metric('방류 첨두유량', f"{K['peak_outflow_cms']:.2f} m³/s", delta('peak_outflow_cms', '{:+.2f}'),
                 delta_color='off')
     c[4].metric('만관 관로', f"{K['full_links']} / {K['n_links']}", delta('full_links', '{:+d}'), delta_color='inverse')
-    c[5].metric('계산 시간', f"{K['elapsed']:.0f}초", help=f"물수지 연속성 오차: 유출 {K['cont_runoff']:.2f}% · "
+    if 'inund_area' in K:
+        c[5].metric('추정 침수면적', f"{K['inund_area']:,.0f} m²", delta('inund_area', '{:+,.0f} m²'),
+                    delta_color='inverse', help='맨홀 월류량을 지형(DTM 2 m)에 채운 간이 추정, 수심 0.1 m 이상. '
+                                                f"추정 최대 침수심 {K['inund_max']:.2f} m")
+    c[6].metric('계산 시간', f"{K['elapsed']:.0f}초", help=f"물수지 연속성 오차: 유출 {K['cont_runoff']:.2f}% · "
                                                        f"흐름 {K['cont_flow']:.2f}%")
     if B is not None:
         st.caption(f'▲▼ 증감은 첫 번째 시나리오 **{base_name}** 대비')
@@ -490,9 +496,14 @@ with tab1:
     left, right = st.columns([3, 2], gap='large')
     with left:
         h1, h2 = st.columns([3, 2])
-        h1.subheader('관로 부하 · 맨홀 월류 지도')
+        h1.subheader('관로 부하 · 맨홀 월류 · 침수 추정 지도')
         avail = [k for k in BASEMAPS if k != '브이월드 위성영상' or secret('VWORLD_KEY')]
         bm = h2.selectbox('배경지도', avail, label_visibility='collapsed')
+        o1, o2 = st.columns([2, 3])
+        show_inund = o1.toggle('간이 침수 추정 표시', value=True)
+        ref_opts = ['없음'] + list(xp2d_layers())
+        ref_key = o2.selectbox('비교 레이어 (XP-SWMM 1D+2D 결과)', ref_opts,
+                               format_func=lambda k: '비교 레이어 없음' if k == '없음' else XP2D_LAYERS[k])
         nodes, links = network(R.params.model)
         lk = R.links.set_index('link')
         cls = link_class(R.links).values
@@ -514,8 +525,6 @@ with tab1:
             size = 9 + 26 * (fl.flood_m3 / vmax) ** 0.5
             txt = [f'<b>맨홀 {r.node}</b><br>월류량 {r.flood_m3:,.0f} m³<br>월류 지속 {r.flood_hr:.1f}시간'
                    for r in fl.itertuples()]
-            fig.add_trace(go.Scattermap(lon=fl.lon, lat=fl.lat, mode='markers', hoverinfo='skip', showlegend=False,
-                                        marker=dict(size=size + 4, color='#ffffff')))
             fig.add_trace(go.Scattermap(lon=fl.lon, lat=fl.lat, mode='markers', text=txt, hoverinfo='text',
                                         name=f'월류 맨홀 ({len(fl)}) · 원 크기=월류량',
                                         marker=dict(size=size, color=FLOOD_COLOR, opacity=0.9)))
@@ -535,18 +544,34 @@ with tab1:
                                     marker=dict(size=13, color='#00b894'), hoverinfo='name'))
         url, attr = BASEMAPS[bm]
         mp = dict(center=dict(lon=nodes.lon.mean(), lat=nodes.lat.mean()), zoom=14.3)
+        layers = []
         if url:
-            mp.update(style='white-bg', layers=[dict(below='traces', sourcetype='raster',
-                                                     source=[url.replace('{key}', secret('VWORLD_KEY'))],
-                                                     sourceattribution=attr)])
+            mp.update(style='white-bg')
+            layers.append(dict(below='traces', sourcetype='raster', source=[url.replace('{key}', secret('VWORLD_KEY'))],
+                               sourceattribution=attr))
         else:
             mp.update(style='open-street-map')
+        overlays = []
+        if ref_key != '없음':
+            overlays += to_geojson_layers(xp2d_layers()[ref_key], opacity=0.55)
+        if show_inund and getattr(R, 'inund', None) is not None:
+            overlays += to_geojson_layers(R.inund)
+        layers += overlays
+        if overlays:
+            for lo, hi, rgb in DEPTH_CLASSES:
+                fig.add_trace(go.Scattermap(lon=[None], lat=[None], mode='markers', hoverinfo='skip',
+                                            marker=dict(size=14, color='rgb(%d,%d,%d)' % rgb),
+                                            name=f'침수심 {lo:g}~{hi:g} m' if hi < 50 else f'침수심 {lo:g} m 이상'))
+        mp.update(layers=layers)
         fig.update_layout(map=mp, margin=dict(l=0, r=0, t=0, b=0), height=600,
                           legend=dict(yanchor='top', y=0.99, xanchor='left', x=0.01, bgcolor='rgba(255,255,255,0.85)',
                                       font=dict(color='#191919', size=12)), uirevision=R.params.model)
         st.plotly_chart(fig, width='stretch')
-        st.caption('관로 색 = 모의 중 최대수심/관 높이 (만관은 압력류가 한 번이라도 발생). '
-                   '1D 해석이라 맨홀에서 넘친 물은 지표로 흘러가지 않고 손실로 계산됩니다.')
+        st.caption('범례 항목을 클릭하면 그 레이어를 켜고 끌 수 있습니다 (더블클릭: 그 항목만 보기). '
+                   '관로 색 = 모의 중 최대수심/관 높이 (만관은 압력류가 한 번이라도 발생). '
+                   '침수 추정 = 맨홀 월류량의 15%(지표에 남는 비율, XP2D로 보정)를 지형의 낮은 곳부터 채운 간이 추정으로, '
+                   '흐름 경로·시간은 고려하지 않아 수심보다 범위를 보는 용도입니다. '
+                   '비교 레이어는 같은 사상·계획홍수위 외수위 조건의 XP-SWMM 1D+2D 최대 침수심입니다.')
 
     with right:
         sysdf = R.system
@@ -600,6 +625,23 @@ with tab1:
                 column_config={'월류량 (m³)': st.column_config.NumberColumn(format='%,.0f'),
                                '월류 시간 (h)': st.column_config.NumberColumn(format='%.1f'),
                                '최대수심 (m)': st.column_config.NumberColumn(format='%.2f')})
+
+    st.divider()
+    st.subheader(f'결과 내려받기 · {active}')
+    st.caption(f'{R.params.describe()} 조건의 결과입니다. CSV는 엑셀에서 바로 열리고, GeoJSON은 QGIS에서 지도로 열 수 있습니다 (좌표 WGS84).')
+    d = st.columns(5)
+    d[0].download_button('맨홀 결과 (CSV)', ex.csv_bytes(ex.nodes_table(R)), f'{active}_맨홀결과.csv', 'text/csv',
+                         width='stretch', help='맨홀별 지반고·최대수심·월류량·월류 시간, 원본 이름과 좌표 포함')
+    d[1].download_button('관로 결과 (CSV)', ex.csv_bytes(ex.links_table(R)), f'{active}_관로결과.csv', 'text/csv',
+                         width='stretch', help='관로별 최대유량·유속·최대수심비·압력류 시간, 통합 전 원본 관로 번호 포함')
+    d[2].download_button('관망 결과 지도 (GeoJSON)', ex.network_geojson(R), f'{active}_관망결과.geojson',
+                         'application/geo+json', width='stretch', help='맨홀(점)·관로(선)에 결과 속성을 붙인 지도 파일')
+    ig = ex.inund_geojson(R)
+    d[3].download_button('침수 추정 범위 (GeoJSON)', ig or b'', f'{active}_침수추정.geojson', 'application/geo+json',
+                         width='stretch', disabled=ig is None, help='간이 침수 추정 수심 구간별 다각형 (침수가 없으면 비활성)')
+    ib = ex.inp_bytes(R)
+    d[4].download_button('SWMM 입력파일 (.inp)', ib or b'', f'{active}_model.inp', 'text/plain', width='stretch',
+                         disabled=ib is None, help='이 시나리오 조건(강우·하천 수위·불투수·조도)이 반영된 경량 모델 입력파일')
 
 # ---------------------------------------------------------------- 지점별 결과
 with tab2:
@@ -712,13 +754,14 @@ with tab3:
         for n in sel:
             r = ss.runs[n]; k = r.kpi
             rows.append({'시나리오': n, '조건': r.params.describe(), '총강우량 (mm)': k['rain_mm'],
-                         '총 월류량 (m³)': k['flood_m3'], '월류 맨홀': k['flood_nodes'],
+                         '총 월류량 (m³)': k['flood_m3'], '월류 맨홀': k['flood_nodes'], '추정 침수면적 (m²)': k.get('inund_area', float('nan')),
                          '방류 첨두유량 (m³/s)': k['peak_outflow_cms'], '만관 관로': k['full_links'],
                          '계산 시간 (초)': k['elapsed']})
         tbl = pd.DataFrame(rows)
         st.dataframe(tbl, hide_index=True, width='stretch', column_config={
             '총강우량 (mm)': st.column_config.NumberColumn(format='%.1f'),
             '총 월류량 (m³)': st.column_config.NumberColumn(format='%,.0f'),
+            '추정 침수면적 (m²)': st.column_config.NumberColumn(format='%,.0f'),
             '방류 첨두유량 (m³/s)': st.column_config.NumberColumn(format='%.2f'),
             '계산 시간 (초)': st.column_config.NumberColumn(format='%.0f')})
         c1, c2 = st.columns(2)
@@ -818,6 +861,19 @@ with tab4:
 
 **실측 하천 수위로 본 2023-08-10**: 위천(사직리)은 강우 첨두 약 2시간 뒤인 14:30에 수위 7.36 m(EL. 80.18 m, 계획홍수위 −0.61 m)까지 올랐습니다. 이 실측 위천 수위(+ 신안천 가상)로 모의하면 총 월류량은 **19,395 m³**로, 계획홍수위 고정 가정(57,202 m³)의 약 1/3입니다 (−66%).
 하천은 **위천 본류**(위천교·서부보·못골교, 방류구 7곳)와 **신안천**(신안교·군위교·봉천교·서부낙차공·동부1교, 14곳)으로 나눠 첨두 수위와 시각을 따로 줍니다. 방류구 수위 = 측점 계획홍수위 + 하천별 계획홍수위 대비 값이므로 수면 기울기는 계획홍수위를 따릅니다.
+
+### 간이 침수 추정과 검증
+1D 모델에서 맨홀로 넘친 물 중 **15%가 지표에 남는다**고 보고, 그 부피를 원본 PCSWMM 2D 셀로 만든 2 m 지형(DTM)의
+낮은 곳부터 채워 침수 범위를 추정합니다 (건물 자리는 물이 들어가지 않음, 계산 0.1초).
+15%는 2023-08-10 XP-SWMM 1D+2D 결과로 보정했고, 2024-07 사상으로 검증했습니다 (당초, 외수위 계획홍수위, 수심 0.1 m 이상).
+
+| 사상 | XP-SWMM 1D+2D 침수면적 | 간이 추정 침수면적 | XP2D 침수 중 추정이 맞춘 비율 |
+|---|---|---|---|
+| 2023-08-10 (보정) | 15,512 m² | 16,824 m² (+8%) | 72% |
+| 2024-07-08~10 (검증) | 27,340 m² | 25,884 m² (−5%) | 64% |
+
+흐름 경로와 시간을 고려하지 않아 오목한 곳에 깊게 고이므로(추정 최대 1.9 m, XP2D 0.96 m), **수심보다 침수 범위**를 보는 용도입니다.
+지도에서 같은 사상의 XP2D 결과를 비교 레이어로 겹쳐 볼 수 있습니다.
 
 ### 한계
 - 1D 관망 해석이라 맨홀에서 넘친 물은 지표면으로 흐르지 않고 손실로 계산됩니다 (원본 용역은 2D 지표 해석 병행).

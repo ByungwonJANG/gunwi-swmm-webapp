@@ -11,6 +11,7 @@ import pandas as pd
 from pyswmm import Links, Nodes, Output, Simulation
 from swmm.toolkit.shared_enum import LinkAttribute, NodeAttribute, SystemAttribute
 
+from .inundation import estimate, summary
 from .scenarios import MODELS, MODES, RAINS, RIVERS, STAGE_RIVER, STATIONS
 
 
@@ -59,6 +60,7 @@ class Result:
     system: pd.DataFrame          # 시간별 강우·유출·방류·월류
     warnings: list = field(default_factory=list)
     river: pd.DataFrame = None    # 하천 수위 (계획홍수위 기준 m), 열 = wicheon/sinan. 자유방류면 None
+    inund: np.ndarray = None      # 간이 침수 추정 수심 격자 (gunwi.inundation, DTM 2 m)
 
     @property
     def out_path(self):
@@ -284,7 +286,27 @@ def run(p: Params, progress=None) -> Result:
         'n_links': len(links),
         'elapsed': elapsed,
     }
-    return Result(p, elapsed, work, kpi, nodes, links, sysdf, warns, river=river_offset(p))
+    # 간이 침수 추정: 맨홀 월류량을 지형에 채움 (계산 0.1초 남짓)
+    xy = node_xy(p.model)
+    pts = [(*xy[n], v) for n, v in zip(nodes.node, nodes.flood_m3) if v > 0.5 and n in xy]
+    inund = estimate(pts)
+    s = summary(inund)
+    kpi.update(inund_area=s['area_m2'], inund_max=s['max_depth'], inund_vol=s['volume_m3'])
+    return Result(p, elapsed, work, kpi, nodes, links, sysdf, warns, river=river_offset(p), inund=inund)
+
+
+@lru_cache(maxsize=4)
+def node_xy(model):
+    """노드 좌표 (EPSG:5187)."""
+    sec, out = None, {}
+    for line in _template(model):
+        s = line.strip()
+        if s.startswith('['):
+            sec = s; continue
+        t = s.split()
+        if sec == '[COORDINATES]' and t:
+            out[t[0]] = (float(t[1]), float(t[2]))
+    return out
 
 
 def node_series(res: Result, node: str) -> pd.DataFrame:
